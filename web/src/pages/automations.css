@@ -1,0 +1,18 @@
+.automation-filters,.automation-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+.automation-filters { padding:16px; border-bottom:1px solid var(--line); align-items:flex-end }
+.automation-filters label { min-width:130px; font-size:12px }
+.automation-filters label:last-of-type { flex:1; max-width:360px }
+.automation-form { display:grid; gap:14px; font-size:13px }
+.automation-form small,.automation-form details,.automation-rules dt,.automation-sources small { color:var(--muted); font-size:12px }
+.automation-form details > summary { cursor:pointer }
+.automation-threshold { display:grid; grid-template-columns: 1.4fr 1fr 1fr; gap:8px }
+.automation-form .field { min-width:0 }
+.automation-form .field input,.automation-form .field select { width:100%; min-width:0 }
+.automation-rules { display:grid; gap:12px; margin:16px 0; grid-template-columns: repeat(auto-fit,minmax(175px,1fr)) }
+.automation-rules dd { margin:3px 0; overflow-wrap:anywhere; font-size:13px }
+.automation-history { margin-top:16px }
+.automation-body { white-space:pre-wrap; line-height:1.7 }
+.automation-sources { padding-left:20px }
+.automation-sources small { display:block; overflow-wrap:anywhere }
+.chat-steer { font-size:12px; margin-top:5px; color:var(--muted) }
+

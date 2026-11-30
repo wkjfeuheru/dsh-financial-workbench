@@ -1,0 +1,15 @@
+.shell { display:grid; grid-template-columns:210px 1fr; min-height:100vh; font:15px "Segoe UI","Microsoft YaHei",sans-serif; color:#16241f; background:#f6f8f6 }
+.shell aside { background:#0b1f1a; color:#edf3ef; padding:32px 18px; display:flex; flex-direction:column }
+.shell aside strong { font:600 24px Georgia,serif; padding:0 12px 32px }
+.shell nav { display:flex; flex-direction:column; gap:6px; flex:1 }
+.shell nav a { color:#cadbd1; text-decoration:none; padding:12px 14px; border-radius:6px }
+.shell nav a[aria-current],.shell nav a:hover { background:#194536; color:white }
+.shell nav a:last-child { margin-top:auto }
+.shell header { border-bottom:1px solid #e0e7e2; background:white; padding:17px 40px; color:#52655b }
+.shell article { padding:24px 40px; max-width:850px }
+.shell p { color:#52655b }
+.shell section { margin-top:32px; background:white; border:1px solid #e0e7e2; border-radius:12px; padding:18px 26px }
+.shell h2 { font-size:18px }
+.shell dl { margin:0 }
+.shell dl div { display:flex; align-items:center; justify-content:space-between; padding:12px 0; border-top:1px solid #edf1ee }
+.shell dd { margin:0 }

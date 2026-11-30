@@ -1,0 +1,210 @@
+name: finance-multiagent
+
+x-storage-env: &storage-env
+  POSTGRES_USER: finance
+  POSTGRES_DB: finance
+  POSTGRES_PASSWORD: ${FMA_DB_PASSWORD:?configure .env first}
+  MINIO_ROOT_USER: finance-storage
+  MINIO_ROOT_PASSWORD: ${FMA_STORAGE_PASSWORD:?configure .env first}
+  OBJECT_BUCKET: finance-artifacts
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    stop_grace_period: 90s
+    environment:
+      POSTGRES_USER: finance
+      POSTGRES_DB: finance
+      POSTGRES_PASSWORD: ${FMA_DB_PASSWORD:?configure .env first}
+    volumes: [pg-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "finance", "-d", "finance"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: finance-storage
+      MINIO_ROOT_PASSWORD: ${FMA_STORAGE_PASSWORD:?configure .env first}
+    volumes: [object-data:/data]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  sandbox-check:
+    image: ${COMPOSE_PROJECT_NAME}-sandbox:p0
+    build: docker/sandbox
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    cpus: 1
+    pids_limit: 64
+    tmpfs: [/tmp]
+    restart: "no"
+
+  init:
+    image: ${COMPOSE_PROJECT_NAME}-backend:p0
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    environment: *storage-env
+    command: ["python", "-m", "finance_multiagent.bootstrap"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      minio: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    image: ${COMPOSE_PROJECT_NAME}-backend:p0
+    pull_policy: never
+    environment:
+      <<: *storage-env
+      FMA_AUTH_MODE: ${FMA_AUTH_MODE:-local}
+      FMA_COOKIE_SECURE: ${FMA_COOKIE_SECURE:-true}
+      WORKSPACE_DATA_ROOT: /workspaces
+      WORKSPACE_BIND_ROOTS: /mnt/bind,/mnt/readonly
+      MODEL_URL: ${FMA_MODEL_URL:-}
+      MODEL_KEY: ${FMA_MODEL_KEY:-}
+      MODEL_FAST: ${FMA_MODEL_FAST:-}
+      MODEL_STANDARD: ${FMA_MODEL_STANDARD:-}
+      MODEL_STRONG: ${FMA_MODEL_STRONG:-}
+      MODEL_PRICE_FAST: ${FMA_MODEL_PRICE_FAST:-0}
+      MODEL_PRICE_STANDARD: ${FMA_MODEL_PRICE_STANDARD:-0}
+      MODEL_PRICE_STRONG: ${FMA_MODEL_PRICE_STRONG:-0}
+      FMA_MAX_CONCURRENT_TURNS: ${FMA_MAX_CONCURRENT_TURNS:-8}
+      FMA_TURN_HOLD_SECONDS: ${FMA_TURN_HOLD_SECONDS:-}
+      FMA_APPROVAL_SLA_HOURS: ${FMA_APPROVAL_SLA_HOURS:-24}
+      FMA_BUDGET_RESERVATION_TTL_HOURS: ${FMA_BUDGET_RESERVATION_TTL_HOURS:-24}
+      FMA_ALERT_QUEUE: ${FMA_ALERT_QUEUE:-7}
+      FMA_ALERT_DISK_PCT: ${FMA_ALERT_DISK_PCT:-90}
+      FMA_ALERT_FAILURE_RATE: ${FMA_ALERT_FAILURE_RATE:-0.1}
+      DATA_GATEWAY_URL: ${FMA_FUYAO_URL:-}
+      DATA_GATEWAY_KEY: ${FMA_FUYAO_KEY:-}
+      KNOWLEDGE_URL: ${FMA_KNOWLEDGE_URL:-}
+      KNOWLEDGE_KEY: ${FMA_KNOWLEDGE_KEY:-}
+    command: ["uvicorn", "finance_multiagent.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    volumes:
+      - workspace-data:/workspaces
+      - ${FMA_BIND_WRITABLE:-./var/bind-writable}:/mnt/bind
+      - ${FMA_BIND_READONLY:-./var/bind-readonly}:/mnt/readonly:ro
+    depends_on:
+      init: { condition: service_completed_successfully }
+      sandbox-check: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz',timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  sandbox-broker:
+    image: ${COMPOSE_PROJECT_NAME}-backend:p0
+    pull_policy: never
+    user: "0:0"
+    network_mode: none
+    environment:
+      SANDBOX_PROJECT: ${COMPOSE_PROJECT_NAME}
+    command: ["sh", "-c", "chown 10001:10001 /staging && exec uvicorn finance_multiagent.jobs.sandbox_broker:app --uds /broker/service.sock"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - sandbox-control:/broker
+      - sandbox-inputs:/staging
+    depends_on:
+      init: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  scheduler:
+    image: ${COMPOSE_PROJECT_NAME}-backend:p0
+    pull_policy: never
+    environment: *storage-env
+    command: ["python", "-m", "finance_multiagent.jobs.scheduler"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time; assert time.time()-os.stat('/tmp/scheduler-ready').st_mtime < 30"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  job-worker:
+    image: ${COMPOSE_PROJECT_NAME}-backend:p0
+    pull_policy: never
+    environment:
+      <<: *storage-env
+      FMA_AUTH_MODE: ${FMA_AUTH_MODE:-local}
+      WORKSPACE_DATA_ROOT: /workspaces
+      MODEL_URL: ${FMA_MODEL_URL:-}
+      MODEL_KEY: ${FMA_MODEL_KEY:-}
+      MODEL_FAST: ${FMA_MODEL_FAST:-}
+      MODEL_STANDARD: ${FMA_MODEL_STANDARD:-}
+      MODEL_STRONG: ${FMA_MODEL_STRONG:-}
+      MODEL_PRICE_FAST: ${FMA_MODEL_PRICE_FAST:-0}
+      MODEL_PRICE_STANDARD: ${FMA_MODEL_PRICE_STANDARD:-0}
+      MODEL_PRICE_STRONG: ${FMA_MODEL_PRICE_STRONG:-0}
+      FMA_MAX_CONCURRENT_TURNS: ${FMA_MAX_CONCURRENT_TURNS:-8}
+      FMA_WORKER_TURN_SLOTS: ${FMA_WORKER_TURN_SLOTS:-8}
+      FMA_TURN_HOLD_SECONDS: ${FMA_TURN_HOLD_SECONDS:-}
+      FMA_APPROVAL_SLA_HOURS: ${FMA_APPROVAL_SLA_HOURS:-24}
+      FMA_BUDGET_RESERVATION_TTL_HOURS: ${FMA_BUDGET_RESERVATION_TTL_HOURS:-24}
+      DATA_GATEWAY_URL: ${FMA_FUYAO_URL:-}
+      DATA_GATEWAY_KEY: ${FMA_FUYAO_KEY:-}
+      KNOWLEDGE_URL: ${FMA_KNOWLEDGE_URL:-}
+      KNOWLEDGE_KEY: ${FMA_KNOWLEDGE_KEY:-}
+    command: ["python", "-m", "finance_multiagent.jobs.worker"]
+    volumes:
+      - workspace-data:/workspaces
+      - sandbox-control:/broker
+      - sandbox-inputs:/staging
+    depends_on:
+      init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time; assert time.time()-os.stat('/tmp/worker-ready').st_mtime < 12"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  web:
+    build: web
+    ports: ["127.0.0.1:${FMA_WEB_PORT:-8180}:80"]
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+volumes:
+  pg-data:
+  redis-data:
+  object-data:
+  workspace-data:
+  sandbox-control:
+  sandbox-inputs:

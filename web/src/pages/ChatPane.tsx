@@ -1,0 +1,320 @@
+import { KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { skillList } from './Planning'
+import { ChatApprovals } from './Reports'
+import { ChatMessage, FileItem, HttpError, Thread, errorMessage, files, threads, workspaces } from '../api'
+import { Icon } from '../icons'
+import { LoadMore, usePagedList } from '../pagination'
+
+const labels: Record<string, string> = {
+  queued: '排队', running: '生成中', succeeded: '完成', failed: '失败', cancelled: '已取消',
+}
+
+type SkillOption = { name: string; description: string; version: string; fingerprint: string; user_selectable: boolean }
+type SkillChip = { name: string; version?: string; fingerprint: string }
+
+function lastMentionAt(text: string) {
+  return Math.max(text.lastIndexOf('@'), text.lastIndexOf('＠'))
+}
+
+function activeMention(text: string): string | null {
+  const at = lastMentionAt(text)
+  if (at < 0) return null
+  const token = text.slice(at + 1)
+  if (/\s/.test(token)) return null
+  return token
+}
+
+function skillMatches(item: SkillOption, query: string) {
+  if (!item.user_selectable) return false
+  if (!query) return true
+  const needle = query.toLowerCase()
+  return [item.name, item.description, item.version].some((value) => value.toLowerCase().includes(needle))
+}
+
+type ChatPaneProps = {
+  thread: Thread | null
+  archived: boolean
+  onOpenSources: (turnId: string) => void
+}
+
+export function ChatPane(props: ChatPaneProps) {
+  return <ThreadChat key={props.thread?.id ?? 'empty'} {...props} />
+}
+
+function ThreadChat({ thread, archived, onOpenSources }: ChatPaneProps) {
+  const client = useQueryClient()
+  const available = useQuery({queryKey:['selectable-skills'],queryFn:()=>skillList(true)})
+  const params = new URLSearchParams((location.hash.split('?')[1] || ''))
+  const [skill,setSkill]=useState(params.get('skill') || '')
+  const [skillChips, setSkillChips] = useState<SkillChip[]>([])
+  const [draft, setDraft] = useState('')
+  const [picked, setPicked] = useState<FileItem[]>([])
+  const [mentionClosed, setMentionClosed] = useState(false)
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const [pending, setPending] = useState('')
+  const [stream, setStream] = useState({id:'', text:''})
+  const [notice, setNotice] = useState('')
+  const terminal = useRef(new Set<string>())
+  const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const retryIdentity = useRef({fingerprint:'', key:''})
+  const running = useQuery({
+    queryKey: ['active-turns', thread?.id, 'running'],
+    enabled: Boolean(thread),
+    queryFn: () => threads.activeTurn(thread!.id,'running'),
+  })
+  const queued = useQuery({
+    queryKey: ['active-turns', thread?.id, 'queued'],
+    enabled: Boolean(thread),
+    queryFn: () => threads.activeTurn(thread!.id,'queued'),
+  })
+  const scroll = useRef<HTMLDivElement>(null)
+  const handler = useRef<(event: string, data: Record<string, unknown>) => void>(() => undefined)
+  const messages = usePagedList(
+    ['messages', thread?.id ?? 'none'],
+    (cursor) => thread ? threads.messages(thread.id, cursor) : Promise.resolve({ items: [], next_cursor: null }),
+  )
+  const workspaceFiles = useQuery({
+    queryKey: ['chat-files', thread?.workspace_id],
+    enabled: Boolean(thread?.workspace_id),
+    queryFn: () => workspaces.files(thread!.workspace_id),
+  })
+  useEffect(() => {
+    const name = params.get('skill')
+    const fingerprint = params.get('fingerprint')
+    if (!name || !fingerprint || !available.data) return
+    const found = available.data.items.find((item) => item.name === name && item.user_selectable)
+    if (found) {
+      setSkillChips([{ name: found.name, version: found.version, fingerprint }])
+      setSkill(name)
+    }
+  }, [available.data, thread?.id])
+  function refreshTurns() {
+    if (refreshTimer.current !== null) return
+    refreshTimer.current = setTimeout(()=>{
+      refreshTimer.current = null
+      void client.invalidateQueries({queryKey:['active-turns',thread?.id]})
+      void client.invalidateQueries({queryKey:['messages',thread?.id]})
+    },60)
+  }
+  handler.current = (event, data) => {
+    const turnId = String(data.turn_id || '')
+    if (event === 'agent.token' && terminal.current.has(turnId)) return
+    if (event === 'agent.token') {
+      setStream(previous => ({id:turnId,text:(previous.id === turnId ? previous.text : '') + String(data.delta || '')}))
+      return
+    }
+    if (event.startsWith('turn.')) refreshTurns()
+    if (event === 'budget.warning') setNotice('本轮费用已达到告警线，仍在继续。')
+    if (event === 'turn.completed' || event === 'turn.failed' || event === 'turn.cancelled') {
+      terminal.current.add(turnId)
+      setStream(previous=>previous.id===turnId ? {id:'',text:''} : previous)
+    }
+  }
+  useEffect(() => {
+    if (!thread) return
+    const source = new EventSource('/api/v1/threads/' + thread.id + '/events')
+    source.onopen = refreshTurns
+    const names = ['turn.queued', 'turn.started', 'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.steer_received', 'turn.steer_applied', 'agent.token', 'budget.warning']
+    const listeners = names.map((name) => {
+      const listener = (event: Event) => {
+        const payload = JSON.parse((event as MessageEvent).data)
+        handler.current(name, payload)
+      }
+      source.addEventListener(name, listener)
+      return [name, listener] as const
+    })
+    return () => {
+      listeners.forEach(([name, listener]) => source.removeEventListener(name, listener))
+      if(refreshTimer.current !== null) clearTimeout(refreshTimer.current)
+      refreshTimer.current=null
+      source.close()
+    }
+  }, [thread?.id])
+  useEffect(() => {
+    scroll.current?.scrollTo({ top: scroll.current.scrollHeight })
+  }, [messages.items, stream.text])
+  const rows = [...(messages.items ?? [])].reverse()
+  const activeTurn = running.data?.items[0]?.id || stream.id
+  const live = activeTurn === stream.id ? stream.text : ''
+  const busy = !!activeTurn || !!queued.data?.items.length
+  const activePhase = activeTurn ? 'running' : busy ? 'queued' : ''
+  const mentionQuery = activeMention(draft)
+  const mentioning = mentionQuery !== null && !mentionClosed
+  const mentionChoices = useMemo(() => {
+    const items = (available.data?.items || []) as SkillOption[]
+    return items.filter((item) => skillMatches(item, mentionQuery || '')).slice(0, 8)
+  }, [available.data, mentionQuery])
+  useEffect(() => { setMentionIndex(0) }, [mentionQuery, mentioning])
+  function chooseSkill(item: SkillOption) {
+    setSkill(item.name)
+    setSkillChips([{ name: item.name, version: item.version, fingerprint: item.fingerprint }])
+    const at = lastMentionAt(draft)
+    setDraft(at >= 0 ? draft.slice(0, at).trimEnd() : draft)
+    setMentionClosed(false)
+    setMentionIndex(0)
+  }
+  async function send(steering=false) {
+    if (!thread || !draft.trim() || pending || archived || (steering && !activeTurn)) return
+    const content = draft
+    const fingerprint = JSON.stringify([steering ? activeTurn : null,content,skill,skillChips,picked.map(file=>file.id)])
+    if (retryIdentity.current.fingerprint!==fingerprint) retryIdentity.current={fingerprint,key:crypto.randomUUID()}
+    const key = retryIdentity.current.key
+    setMentionClosed(false)
+    setPending('发送中')
+    setNotice('')
+    try {
+      const selected = skillChips[0] || (available.data?.items as SkillOption[] | undefined)?.find((item) => item.name === skill)
+      const refs = selected ? [{ name: selected.name, fingerprint: selected.fingerprint }] : []
+      if (steering) await threads.steer(thread.id,activeTurn,content,key)
+      else await threads.send(thread.id, content, key, refs, picked.map((file) => file.id))
+      retryIdentity.current = {fingerprint:'',key:''}
+      setDraft('')
+      setSkill('')
+      setSkillChips([])
+      setPicked([])
+      setPending('')
+      refreshTurns()
+    } catch (error) {
+      setPending('')
+      setNotice(steering && error instanceof HttpError && error.error.code==='turn_not_running' ? '当前回答已结束，可将输入作为新消息发送。' : errorMessage(error))
+      refreshTurns()
+    }
+  }
+  async function cancel(id:string) {
+    if (!thread) return
+    try {
+      await threads.cancel(thread.id, id)
+      refreshTurns()
+    } catch (error) {
+      setNotice(errorMessage(error))
+    }
+  }
+  if (!thread) return <div className="empty" style={{ padding: 60 }}>
+    <div className="big">还没有会话</div>
+    <p className="muted small">创建一个会话后即可提问。刷新后仍能读回终态回答。</p>
+  </div>
+  return <>
+    <div className="chat-scroll" id="chat-scroll" ref={scroll}>
+      <div className="conversation">
+        <ChatApprovals thread={thread.id}/>
+        {messages.isError ? <p role="alert">{errorMessage(messages.error)}</p> : null}
+        {messages.hasNextPage ? <LoadMore list={messages} label="加载更早的消息" /> : null}
+        {rows.map((item) => <Message key={item.id + item.role} item={item} onOpenSources={onOpenSources} onCancel={cancel}/>)}
+        {live ? <article className="msg-assistant">
+          <div className="msg-author"><span className="author-mark"><Icon name="cpu" /></span><strong>助手</strong><span className="time">生成中</span></div>
+          <div className="bubble-user" style={{ alignSelf: 'stretch', background: 'transparent', border: 0, padding: 0 }}><p>{live}</p></div>
+        </article> : null}
+      </div>
+    </div>
+    <div className="chat-composer"><div className="composer-shell">
+      {skillChips.length ? <div className="skill-chips">{skillChips.map((chip) => <span key={chip.fingerprint} className="skill-chip">{chip.name}@{chip.version || 'pinned'}<button type="button" aria-label="移除技能" onClick={() => { setSkillChips([]); setSkill('') }}>×</button></span>)}</div> : null}
+      {picked.length ? <div className="skill-chips">{picked.map((file) => <span key={file.id} className="skill-chip">{file.name}<button type="button" aria-label="移除附件" onClick={() => setPicked((rows) => rows.filter((row) => row.id !== file.id))}>×</button></span>)}</div> : null}
+      {available.isError ? <div className="notice red" role="alert"><Icon name="alert" /><span>{errorMessage(available.error)}</span></div> : null}
+      <textarea rows={2} value={draft} aria-label="输入研究问题" placeholder={archived ? '归档工作区不能发送' : '输入研究问题，用 @ 选择技能'}
+        disabled={archived || !!pending} aria-expanded={mentioning} aria-controls="skill-mention-list"
+        aria-activedescendant={mentioning && mentionChoices[mentionIndex] ? 'skill-option-' + mentionChoices[mentionIndex].name : undefined}
+        onChange={(event) => {
+          const value = event.target.value
+          const previous = mentionQuery
+          setDraft(value)
+          const next = activeMention(value)
+          if (next === null || next !== previous) setMentionClosed(false)
+        }}
+        onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
+          if (mentioning) {
+            if (event.key === 'ArrowDown') {
+              event.preventDefault()
+              setMentionIndex((index) => Math.min(index + 1, Math.max(mentionChoices.length - 1, 0)))
+              return
+            }
+            if (event.key === 'ArrowUp') {
+              event.preventDefault()
+              setMentionIndex((index) => Math.max(index - 1, 0))
+              return
+            }
+            if (event.key === 'Enter' || event.key === 'Tab') {
+              const choice = mentionChoices[mentionIndex]
+              if (choice) { event.preventDefault(); chooseSkill(choice) }
+              else if (event.key === 'Enter' && !event.shiftKey) event.preventDefault()
+              return
+            }
+            if (event.key === 'Escape') { event.preventDefault(); setMentionClosed(true); return }
+          }
+          if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void send() }
+        }} />
+      {mentioning ? <div className="mention-list" id="skill-mention-list" role="listbox">{
+        mentionChoices.length
+          ? mentionChoices.map((item, index) =>
+            <button key={item.name} id={'skill-option-' + item.name} type="button" role="option"
+              aria-selected={index === mentionIndex} onMouseEnter={() => setMentionIndex(index)}
+              onClick={() => chooseSkill(item)}>{item.name}@{item.version} · {item.description}</button>)
+          : <div className="mention-empty">没有匹配的技能</div>
+      }</div> : null}
+      <div className="composer-bar">
+        <select aria-label="本回合技能" value={skill} disabled={!!pending||archived} onChange={(event) => {
+          const name = event.target.value
+          const found = (available.data?.items as SkillOption[] | undefined)?.find((item) => item.name === name)
+          setSkill(name)
+          setSkillChips(found ? [{ name: found.name, version: found.version, fingerprint: found.fingerprint }] : [])
+        }}><option value="">选择技能</option>{available.data?.items.map(s=><option key={s.name} value={s.name}>{s.description}</option>)}</select>
+        <select aria-label="绑定工作区文件" disabled={!!pending||archived} value="" onChange={(event) => {
+          const item = workspaceFiles.data?.items.find((file) => file.id === event.target.value)
+          if (item && !picked.some((file) => file.id === item.id)) setPicked([...picked, item])
+        }}><option value="">工作区文件</option>
+          {!workspaceFiles.isPending && !workspaceFiles.data?.items.length ? <option value="__empty" disabled>暂无已入库文件</option> : null}
+          {workspaceFiles.data?.items.map((file) => <option key={file.id} value={file.id}>{file.path}</option>)}</select>
+        <label className="btn ghost">{'上传附件'}<input type="file" hidden disabled={archived || !!pending} onChange={async (event) => {
+          const file = event.target.files?.[0]
+          event.currentTarget.value = ''
+          if (!file || !thread) return
+          try {
+            const uploaded = await files.upload(thread.workspace_id, file)
+            setPicked((rows) => rows.some((item) => item.id === uploaded.id) ? rows : [...rows, uploaded])
+            client.invalidateQueries({ queryKey: ['chat-files', thread.workspace_id] })
+            client.invalidateQueries({ queryKey: ['files', thread.workspace_id] })
+          } catch (error) { setNotice(errorMessage(error)) }
+        }}/></label>
+        <span className="hint"><Icon name="info" />{pending || labels[activePhase] || '就绪'}{notice ? ' · ' + notice : ''}</span>
+        {!!activeTurn && <button type="button" className="btn" disabled={!!pending||archived||!draft.trim()||!!skill||!!picked.length} title="向当前回答补充文字要求"
+          onClick={()=>void send(true)}>补充到当前回答</button>}
+        <button type="button" className={busy?'btn primary':'send-btn'} aria-label={busy?'排队发送':'发送'} disabled={archived || !!pending || !draft.trim()} onClick={() => void send()}>
+          <Icon name="send" />{busy?'排队发送':''}</button>
+      </div>
+    </div></div>
+  </>
+}
+
+function draftLinks(text:string) {
+  const links = [...new Set(text.match(/#\/automations\/au_[a-f0-9]{32}(?![a-f0-9])/gi) || [])]
+  return links.map(href=><a key={href} className="btn sm" href={href}>核对并启用定时任务</a>)
+}
+function Message({ item, onOpenSources, onCancel }: { item: ChatMessage; onOpenSources: (turnId: string) => void; onCancel:(id:string)=>Promise<void> }) {
+  if (item.role === 'user') return <article className="msg-user">
+    <div className="meta">{item.created_at?.replace('T', ' ').slice(0, 16)} · {labels[item.status || ''] || item.status}</div>
+    <div className="bubble-user"><p>{item.content}</p>
+      {item.attachments?.length ? <p className="tiny">{item.attachments.map((file) => file.name || file.file_id).join('、')} · {item.attachments.map((file) => file.sha256?.slice(0, 12)).join(' ')}</p> : null}
+    </div>
+    {item.steers?.map(s=><div className="chat-steer" key={s.steer_id}>{s.status==='applied'?'补充已应用':'补充已接收'} · {s.content}</div>)}
+    {item.turn_id && (item.status==='queued'||item.status==='running') && <button type="button" className="btn xs" onClick={()=>void onCancel(item.turn_id!)}>{item.status==='queued'?'取消排队':'取消回答'}</button>}
+  </article>
+  if (item.role === 'tool') return <div className="tiny muted">工具 {item.content}{draftLinks(item.content)}</div>
+  const failed = item.data_status === 'failed' || item.status === 'failed'
+  return <article className="msg-assistant">
+    <div className="msg-author"><span className="author-mark"><Icon name="cpu" /></span><strong>助手</strong>
+      <span className="time">{labels[item.status || ''] || ''}</span>
+      {item.turn_id ? <button type="button" className="mini-icon-btn" aria-label="查看来源" onClick={() => onOpenSources(item.turn_id!)}><Icon name="search" /></button> : null}
+    </div>
+    {failed ? <div className="notice amber"><Icon name="info" /><div>本次没有成功完成取数。下面的文字不能当作已验证数据。</div></div> : null}
+    <p style={{ whiteSpace: 'pre-wrap', lineHeight: 1.7 }}>{item.content}</p>
+    {draftLinks(item.content)}
+    {(item.calculation_receipts ?? (item.calculation_receipt ? [item.calculation_receipt] : [])).map((receipt, index, all) =>
+      <a key={receipt.artifact_id} href={`/api/v1/artifacts/${encodeURIComponent(receipt.artifact_id)}/content`}
+        target="_blank" rel="noreferrer">查看计算回执{all.length > 1 ? ` ${index + 1}` : ''} · v{receipt.version}</a>)}
+    {item.citations?.length ? <div className="msec"><div className="msec-title">本次实际取数</div>
+      {item.citations.map((cite) => <button key={cite.provenance_id} type="button" className="file-row" onClick={() => item.turn_id && onOpenSources(item.turn_id)}>
+        <span className="break">{cite.source} · {cite.tool} · {cite.as_of || '无 as_of'} · {cite.pit_quality}</span>
+      </button>)}
+    </div> : null}
+  </article>
+}

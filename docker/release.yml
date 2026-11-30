@@ -1,0 +1,29 @@
+services:
+  wal-init:
+    image: postgres:16-alpine
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec", "chown postgres:postgres /wal && chmod 0700 /wal"]
+    volumes:
+      - ${FMA_WAL_DIR:?set a dedicated WAL archive directory}:/wal
+    restart: "no"
+  postgres:
+    depends_on:
+      wal-init: { condition: service_completed_successfully }
+    volumes:
+      - ${FMA_WAL_DIR:?set a dedicated WAL archive directory}:/wal
+    command:
+      - postgres
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=1800
+      - -c
+      - archive_command=if test -f /wal/%f; then cmp -s "%p" /wal/%f; else cp "%p" /wal/%f.tmp && sync /wal/%f.tmp && mv /wal/%f.tmp /wal/%f && sync /wal; fi
+  api:
+    environment:
+      FMA_AUTH_MODE: account
+      FMA_COOKIE_SECURE: ${FMA_COOKIE_SECURE:-true}
+  job-worker:
+    environment:
+      FMA_AUTH_MODE: account
+

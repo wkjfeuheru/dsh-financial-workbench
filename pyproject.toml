@@ -1,0 +1,33 @@
+[project]
+name = "finance-multiagent"
+version = "0.1.0"
+description = "Local financial research assistant"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "alembic>=1.16,<2",
+    "fastapi>=0.116,<1",
+    "docxtpl>=0.20,<0.21",
+    "httpx>=0.28,<0.29",
+    "langchain>=1.0,<2",
+    "langchain-openai>=0.3,<2",
+    "langgraph>=1.0,<2",
+    "langgraph-checkpoint-postgres>=2,<4",
+    "minio>=7.2,<8",
+    "psycopg[binary]>=3.2,<4",
+    "python-multipart>=0.0.34",
+    "pyyaml>=6,<7",
+    "redis>=6,<8",
+    "sqlalchemy>=2.0,<2.1",
+    "uvicorn>=0.35,<1",
+    "opentelemetry-sdk==1.45.2",
+    "pypdf>=5,<7",
+    "croniter>=6,<7",
+    "exchange-calendars>=4.13,<5",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
